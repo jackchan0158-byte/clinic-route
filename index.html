@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clinic Route Lab</title>
+<style>
+:root{color-scheme:light;--ink:#17313c;--muted:#526975;--green:#006b61;--line:#c9d9d8;--paper:#fcfdfa}
+*{box-sizing:border-box}body{margin:0;background:#edf3ef;color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+header{background:#12303a;color:#fff;padding:28px max(5%,calc((100% - 1120px)/2)) 26px}
+h1{font-size:clamp(32px,5vw,52px);line-height:1.08;margin:7px 0}h2{margin:0 0 10px;font-size:21px}
+p{margin:0 0 9px}header small{color:#9fe6d7;font-weight:650}header p{color:#d2e4e5}
+main{width:min(1120px,90%);margin:23px auto 34px}
+form{display:flex;align-items:end;gap:15px;flex-wrap:wrap;margin-bottom:22px}
+label{display:grid;gap:5px;font-weight:650}select,input,button{font:inherit}
+select,input{padding:8px 10px;border:1px solid #a6b9b9;border-radius:5px;background:#fff;color:var(--ink)}
+button,.download{display:inline-block;padding:9px 14px;border:1px solid var(--green);border-radius:5px;font-weight:650;cursor:pointer;text-decoration:none}
+button{background:var(--green);color:white}.download{color:var(--green);background:var(--paper)}
+input{width:125px}.compare{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:19px}
+.metric{border-top:3px solid var(--line);background:var(--paper);padding:10px 13px}
+.metric:nth-child(2){border-color:var(--green)}.metric strong{font-size:29px;display:block;line-height:1.15}
+.columns{display:grid;grid-template-columns:1.35fr 1fr;gap:15px}
+section{background:var(--paper);padding:16px;border:1px solid var(--line)}
+svg{width:100%;height:auto;display:block;font-family:system-ui,sans-serif}
+.route{padding:9px 0;color:var(--green);font-weight:650}
+.note,footer{color:var(--muted);font-size:14px}footer{padding-top:16px}
+#status{margin-bottom:10px;color:var(--green);font-weight:650}
+#routeList{padding-left:28px;margin:8px 0 15px;columns:2}
+#routeList li{break-inside:avoid;margin-right:10px}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #bd5a12;outline-offset:2px}
+@media(max-width:760px){.columns{grid-template-columns:1fr}.compare{gap:8px}.metric strong{font-size:23px}}
+header a{color:#fff;text-underline-offset:3px}
+</style>
+</head>
+<body>
+<header><small>BME6145 course project · Genetic Algorithm</small><h1>Clinic Route Lab</h1><p>Plan a round trip for one health-check package.</p><p><a href="https://colab.research.google.com/github/jackchan0158-byte/clinic-route/blob/main/%E4%BB%A3%E7%A0%81Clinic_Route_Lab_Colab.ipynb">Run the report notebook in Google Colab</a> · <a href="https://github.com/jackchan0158-byte/clinic-route">Source on GitHub</a></p></header>
+<main>
+<form id="controls">
+<label>Package and corridor status<select id="model"></select></label>
+<label>Random seed<input type="number" id="seed" min="1" max="4294967295" value="7" required></label>
+<button type="submit">Plan route</button><a class="download" id="save" download="clinic_route.csv">Export route CSV</a>
+</form>
+<div id="status" role="status"></div>
+<div class="compare" aria-label="Route distance comparison">
+<div class="metric">Fixed checklist<strong id="fixed"></strong></div>
+<div class="metric">Genetic algorithm<strong id="ga"></strong></div>
+<div class="metric">Nearest eligible station<strong id="greedy"></strong></div>
+</div>
+<div class="columns">
+<section><h2>Suggested route</h2><div id="map"></div><p class="note">Schematic connections. Distances use the rectilinear grid and the selected corridor penalty.</p></section>
+<section><h2>Visit order</h2><ol id="routeList"></ol><p class="note" id="rules"></p><h2>Best distance by generation</h2><div id="history"></div></section>
+</div>
+<footer>This browser demo and the Colab notebook use different synthetic clinic layouts. Synthetic layout and example workflow rules. The planner models walking distance for one visit. Staff review the route before use.</footer>
+</main>
+<script>
+/* BME6145 health-check routing prototype. All layout data are synthetic. */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.Clinic = api;
+})(globalThis, function () {
+  "use strict";
+
+  // Points represent rooms on a synthetic rectilinear walking grid, in metres.
+  const rooms = {
+    R: ["Reception", 12, 12], V: ["Vitals", 24, 12],
+    E: ["ECG", 72, 12], H: ["Hearing", 84, 30],
+    B: ["Blood collection", 26, 52], U: ["Ultrasound", 62, 49],
+    C: ["Consultation", 34, 72], X: ["X-ray", 91, 66],
+    D: ["Vision", 49, 25], S: ["Spirometry", 13, 38],
+    N: ["Nurse review", 66, 73], A: ["Audiology desk", 99, 42],
+  };
+  const scenarios = {
+    basic: { name: "Basic package", stops: [..."VEHBUC"], pairs: ["BC", "VC"] },
+    extended: { name: "Extended package", stops: [..."VEHBXUDC"], pairs: ["BC", "VC", "UC"] },
+    alternate: { name: "Extended package + corridor work", stops: [..."VEHBXUDC"], pairs: ["BC", "VC", "UC"], crossing: 34 },
+    stress: { name: "Stress test", stops: [..."VEHBXUDSNAC"], pairs: ["BC", "VC", "UC", "EN", "HN", "HA"], crossing: 34 },
+  };
+  const config = Object.freeze({ population: 48, generations: 90, tournament: 3, elite: 2, crossover: 0.90, mutation: 0.20 });
+
+  function rng(seed) {
+    let state = (seed >>> 0) || 0x9e3779b9;
+    return () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 0) / 4294967296;
+    };
+  }
+
+  function distance(model, a, b) {
+    const [, x1, y1] = rooms[a];
+    const [, x2, y2] = rooms[b];
+    const crossed = (x1 < 55) !== (x2 < 55);
+    return Math.abs(x1 - x2) + Math.abs(y1 - y2) + (crossed ? model.crossing || 0 : 0);
+  }
+
+  function total(model, order) {
+    const path = ["R", ...order, "R"];
+    return path.slice(1).reduce((sum, to, i) => sum + distance(model, path[i], to), 0);
+  }
+
+  function feasible(model, order) {
+    return order.length === model.stops.length &&
+      new Set(order).size === order.length &&
+      order.every(id => model.stops.includes(id)) &&
+      model.pairs.every(([a, b]) => order.indexOf(a) < order.indexOf(b));
+  }
+
+  function ready(model, id, remaining) {
+    return model.pairs.every(([a, b]) => b !== id || !remaining.includes(a));
+  }
+
+  // Stable topological repair preserves the candidate's priority where feasible.
+  function repair(model, order) {
+    const remaining = [...order];
+    const result = [];
+    while (remaining.length) {
+      const index = remaining.findIndex(id => ready(model, id, remaining));
+      if (index < 0) throw new Error("Cyclic precedence rules");
+      result.push(remaining.splice(index, 1)[0]);
+    }
+    return result;
+  }
+
+  function shuffle(items, random) {
+    const out = [...items];
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  }
+
+  function twoPositions(n, random) {
+    const a = Math.floor(random() * n);
+    const pick = Math.floor(random() * (n - 1));
+    const b = pick >= a ? pick + 1 : pick;
+    return a < b ? [a, b] : [b, a];
+  }
+
+  function orderCrossover(a, b, lo, hi) {
+    const child = new Array(a.length);
+    const segment = a.slice(lo, hi + 1);
+    segment.forEach((id, i) => { child[lo + i] = id; });
+    let write = (hi + 1) % a.length;
+    for (let i = 1; i <= b.length; i++) {
+      const id = b[(hi + i) % b.length];
+      if (segment.includes(id)) continue;
+      child[write] = id;
+      write = (write + 1) % a.length;
+    }
+    return child;
+  }
+
+  function genetic(model, seed, options = config) {
+    const random = rng(seed);
+    const evaluate = order => ({ order, cost: total(model, order) });
+    let population = Array.from({ length: options.population }, () =>
+      evaluate(repair(model, shuffle(model.stops, random))));
+    const rank = () => population.sort((a, b) => a.cost - b.cost);
+    function tournament() {
+      const entrants = new Set();
+      while (entrants.size < options.tournament) {
+        entrants.add(Math.floor(random() * population.length));
+      }
+      return population[Math.min(...entrants)].order;
+    }
+    rank();
+    const history = [population[0].cost];
+    for (let generation = 0; generation < options.generations; generation++) {
+      const next = population.slice(0, options.elite);
+      while (next.length < options.population) {
+        const parent = tournament();
+        let child = [...parent];
+        if (random() < options.crossover) {
+          const [lo, hi] = twoPositions(child.length, random);
+          child = orderCrossover(parent, tournament(), lo, hi);
+        }
+        if (random() < options.mutation) {
+          const [a, b] = twoPositions(child.length, random);
+          [child[a], child[b]] = [child[b], child[a]];
+        }
+        next.push(evaluate(repair(model, child)));
+      }
+      population = next;
+      rank();
+      history.push(population[0].cost);
+    }
+    return { ...population[0], history };
+  }
+
+  function greedy(model) {
+    const remaining = [...model.stops];
+    const order = [];
+    let at = "R";
+    while (remaining.length) {
+      const eligible = remaining.filter(id => ready(model, id, remaining));
+      if (!eligible.length) throw new Error("Cyclic precedence rules");
+      const next = eligible.reduce((a, b) => distance(model, at, a) <= distance(model, at, b) ? a : b);
+      remaining.splice(remaining.indexOf(next), 1);
+      order.push(next);
+      at = next;
+    }
+    return { order, cost: total(model, order) };
+  }
+
+  function exact(model) {
+    // For the small test cases, enumerate every precedence-feasible route.
+    let result = { order: [], cost: Infinity, count: 0 };
+    function visit(order, remaining, at, cost) {
+      if (!remaining.length) {
+        result.count++;
+        const closed = cost + distance(model, at, "R");
+        if (closed < result.cost) result = { ...result, order, cost: closed };
+        return;
+      }
+      for (const id of remaining) {
+        if (ready(model, id, remaining)) {
+          visit([...order, id], remaining.filter(other => other !== id), id, cost + distance(model, at, id));
+        }
+      }
+    }
+    visit([], model.stops, "R", 0);
+    return result;
+  }
+
+  return { rooms, scenarios, config, distance, total, feasible, repair, orderCrossover, genetic, greedy, exact };
+});
+
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const {rooms, scenarios} = Clinic;
+Object.entries(scenarios).forEach(([id, model]) => $("model").add(new Option(model.name, id)));
+$("model").value = "extended";
+let csvUrl;
+const point = id => [45 + rooms[id][1] * 4.6, 28 + rooms[id][2] * 3.6];
+
+function showMap(model, order) {
+  const ids = ["R", ...order];
+  const path = [...ids, "R"];
+  const barrier = model.crossing
+    ? '<rect x="292" y="47" width="13" height="265" fill="#efb97a" opacity=".65"/><text x="304" y="42" fill="#7f3c0d" font-size="12" text-anchor="middle">corridor work</text>'
+    : "";
+  const lines = path.slice(1).map((id, i) => {
+    const a = point(path[i]);
+    const b = point(id);
+    const line = 'x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"';
+    return '<line '+line+' stroke="'+(i===order.length?"#7b9099":"#006b61")+'" stroke-width="3.3" '+(i===order.length?'stroke-dasharray="5 5"':'')+'/>';
+  }).join("");
+  const nodes = ids.map((id, i) => {
+    const [x, y] = point(id);
+    return '<circle cx="'+x+'" cy="'+y+'" r="13" fill="'+(i?"#fff":"#12303a")+'" stroke="#006b61" stroke-width="2"/>'+
+      '<text x="'+x+'" y="'+(y+4.8)+'" font-size="12" font-weight="700" text-anchor="middle" fill="'+(i?"#12303a":"#fff")+'">'+(i || "R")+'</text>';
+  }).join("");
+  $("map").innerHTML = '<svg viewBox="0 0 555 330" role="img" aria-label="Numbered map of the proposed route"><defs><pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#dde9e5"/></pattern></defs><rect width="555" height="330" fill="url(#grid)"/>'+barrier+lines+nodes+'</svg>';
+}
+
+function showHistory(values) {
+  const lo = values.at(-1);
+  const hi = values[0];
+  const points = values.map((n, i) => (48 + i * 307 / (values.length - 1))+","+(77 - 57 * (n - lo) / Math.max(1, hi - lo))).join(" ");
+  $("history").innerHTML = '<svg viewBox="0 0 375 105" role="img" aria-label="Best distance went from '+hi+' to '+lo+' metres"><path d="M46 16V80H359" stroke="#aabebd" fill="none"/><polyline points="'+points+'" fill="none" stroke="#006b61" stroke-width="3"/><g fill="#526975" font-size="12"><text x="0" y="24">'+hi+' m</text><text x="0" y="80">'+lo+' m</text><text x="46" y="99">0</text><text x="337" y="99">'+(values.length - 1)+'</text></g></svg>';
+}
+
+function plan(event) {
+  event?.preventDefault();
+  const model = scenarios[$("model").value];
+  const run = Clinic.genetic(model, Number($("seed").value));
+  if (!Clinic.feasible(model, run.order)) throw new Error("Route failed constraint checks");
+  const comparison = Clinic.total(model, Clinic.repair(model, model.stops));
+  $("fixed").textContent = comparison+" m";
+  $("ga").textContent = run.cost+" m";
+  $("greedy").textContent = Clinic.greedy(model).cost+" m";
+  $("status").textContent = "Route verified · "+model.stops.length+" required stations · "+model.pairs.length+" precedence rules";
+  $("rules").textContent = "Precedence: "+model.pairs.map(([a,b]) => rooms[a][0]+" before "+rooms[b][0]).join(" · ")+".";
+  $("routeList").replaceChildren(...[...run.order, "R"].map(id => {
+    const li = document.createElement("li");
+    li.textContent = rooms[id][0];
+    return li;
+  }));
+  showMap(model, run.order);
+  showHistory(run.history);
+  const path = ["R", ...run.order, "R"];
+  const rows = path.map((id, i) => [i, rooms[id][0], i ? Clinic.distance(model, path[i-1], id) : 0].join(","));
+  if (csvUrl) URL.revokeObjectURL(csvUrl);
+  csvUrl = URL.createObjectURL(new Blob([["step,station,leg_distance_m", ...rows].join("\n")+"\n"], {type:"text/csv"}));
+  $("save").href = csvUrl;
+}
+
+$("controls").addEventListener("submit", plan);
+plan();
+</script>
+</body>
+</html>
